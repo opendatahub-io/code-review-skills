@@ -294,20 +294,31 @@ class ActionStaticTests(PanelTestCase):
             self.assertRegex(block, rf"""(?m)^\s*{var}:\s*(''|"")\s*$""")
         self.assertNotIn("github.token", block)
 
-    def test_only_the_standdown_and_post_steps_hold_the_token(self):
+    def test_only_the_standdown_threads_and_post_steps_hold_the_token(self):
         holders = [
             re.search(r"(?m)^name:\s*(.+)$", block).group(1).strip()
             for block in action_steps()
             if "github.token" in block
         ]
-        self.assertEqual(holders, ["Check for a review that should win", "Post the review"])
-        self.assertIn('review-pr.sh" standdown', run_text(find_step(holders[0])))
-        self.assertIn('review-pr.sh" post', run_text(find_step(holders[1])))
-        # The standdown step only reads, so it keeps the workflow token even with an App.
         self.assertEqual(
-            step_env_value("Check for a review that should win", "GITHUB_TOKEN"),
-            "${{ github.token }}",
+            holders,
+            [
+                "Check for a review that should win",
+                "Collect prior review threads",
+                "Post the review",
+            ],
         )
+        self.assertIn('review-pr.sh" standdown', run_text(find_step(holders[0])))
+        self.assertIn('review-pr.sh" threads', run_text(find_step(holders[1])))
+        self.assertIn('review-pr.sh" post', run_text(find_step(holders[2])))
+        # The standdown and threads steps only read, so they keep the workflow token even with
+        # an App, and run in RUNNER_TEMP, away from the PR's files.
+        for step in holders[:2]:
+            with self.subTest(step):
+                self.assertEqual(step_env_value(step, "GITHUB_TOKEN"), "${{ github.token }}")
+                self.assertRegex(
+                    find_step(step), r"(?m)^\s*working-directory: \$\{\{ runner\.temp \}\}\s*$"
+                )
 
     def test_the_post_token_is_the_callers_then_the_apps_then_the_workflows(self):
         self.assertEqual(
@@ -447,9 +458,17 @@ class ActionStaticTests(PanelTestCase):
                 self.assertEqual(readers, ["Mint the posting token"])
 
     def test_only_the_post_step_reads_the_caller_token_and_its_login(self):
-        # The check step also reads bot_login, which is not secret, to validate it early.
+        # The check step also reads bot_login, which is not secret, to validate it early, and the
+        # threads step to recognize threads a personal access token posted.
         for var, expected in (
-            ("inputs.bot_login", ["Check the event and credentials", "Post the review"]),
+            (
+                "inputs.bot_login",
+                [
+                    "Check the event and credentials",
+                    "Collect prior review threads",
+                    "Post the review",
+                ],
+            ),
             ("steps.app-token", ["Post the review"]),
         ):
             readers = [
@@ -474,15 +493,26 @@ class ActionStaticTests(PanelTestCase):
                     mentions.setdefault(name, []).append(line.strip())
         self.assertEqual(
             sorted(mentions),
-            ["Check the event and credentials", "Mint the posting token", "Post the review"],
+            [
+                "Check the event and credentials",
+                "Collect prior review threads",
+                "Mint the posting token",
+                "Post the review",
+            ],
         )
         (mint_line,) = mentions["Mint the posting token"]
         self.assertTrue(mint_line.startswith("if: "), mint_line)
         self.assertNotRegex(mint_line, r"inputs\.github_token(?! == '')")
-        # The check step only compares it with '' to pick the bot_login to validate.
-        (check_line,) = mentions["Check the event and credentials"]
-        self.assertTrue(check_line.startswith("AI_REVIEW_BOT_LOGIN: "), check_line)
-        self.assertNotRegex(check_line, r"inputs\.github_token(?! != '')")
+        # The check and threads steps only compare it with '' to pick the bot_login.
+        for step in ("Check the event and credentials", "Collect prior review threads"):
+            with self.subTest(step):
+                (line,) = mentions[step]
+                self.assertTrue(line.startswith("AI_REVIEW_BOT_LOGIN: "), line)
+                self.assertNotRegex(line, r"inputs\.github_token(?! != '')")
+        self.assertEqual(
+            step_env_value("Collect prior review threads", "AI_REVIEW_BOT_LOGIN"),
+            step_env_value("Check the event and credentials", "AI_REVIEW_BOT_LOGIN"),
+        )
         post_vars = sorted(line.split(":", 1)[0] for line in mentions["Post the review"])
         self.assertEqual(
             post_vars, ["AI_REVIEW_BOT_LOGIN", "AI_REVIEW_CALLER_TOKEN", "GITHUB_TOKEN"]
@@ -542,6 +572,7 @@ class ActionStaticTests(PanelTestCase):
             [
                 "Check out the pull request head",
                 "Prepare the diff",
+                "Collect prior review threads",
                 "Review the pull request",
                 "Mint the posting token",
                 "Post the review",
@@ -553,6 +584,7 @@ class ActionStaticTests(PanelTestCase):
         for step in (
             "Check out the pull request head",
             "Prepare the diff",
+            "Collect prior review threads",
             "Review the pull request",
             "Post the review",
         ):
@@ -1880,6 +1912,28 @@ class ReviewTests(ReviewTestCase):
         self.assertEqual(self.record()["argv"], self.expected_argv())
         self.assertIn("::warning::org_review_rules is not passed to the codex harness", proc.stdout)
 
+    def test_threads_file_is_the_last_prompt_word_for_claude_code(self):
+        write(self.ai_dir, "org-rules.yaml", "tone_instructions: Be brief.\n")
+        write(self.ai_dir, "threads.json", '{"version": 1, "threads": []}\n')
+        proc = self.review(AI_REVIEW_HARNESS="claude-code", ANTHROPIC_API_KEY="sk-ant")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        prompt = self.record()["argv"][self.record()["argv"].index("--effort") + 2]
+        self.assertTrue(
+            prompt.endswith("/workspace/org-rules.yaml /workspace/threads.json"), prompt
+        )
+
+    def test_codex_and_a_symlinked_threads_file_do_not_get_the_threads_word(self):
+        write(self.ai_dir, "threads.json", '{"version": 1, "threads": []}\n')
+        proc = self.review()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.record()["argv"], self.expected_argv())
+        self.assertIn("::warning::Prior review threads are not passed to the codex", proc.stdout)
+        os.remove(os.path.join(self.ai_dir, "threads.json"))
+        os.symlink(os.path.join(self.ai_dir, "pr.diff"), os.path.join(self.ai_dir, "threads.json"))
+        proc = self.review(AI_REVIEW_HARNESS="claude-code", ANTHROPIC_API_KEY="sk-ant")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.record()["argv"], self.expected_argv(harness="claude-code"))
+
     def test_model_is_passed_when_set(self):
         self.review(AI_REVIEW_MODEL="some-model")
         self.assertEqual(self.record()["argv"], self.expected_argv(model="some-model"))
@@ -2279,7 +2333,7 @@ class ReviewPyLockTests(unittest.TestCase):
             for line in SCRIPT.read_text(encoding="utf-8").splitlines()
             if "UV_PYTHON=" in line and not line.lstrip().startswith("#")
         ]
-        self.assertEqual(len(calls), 3, calls)
+        self.assertEqual(len(calls), 4, calls)
         for line in calls:
             with self.subTest(line):
                 self.assertIn("UV_NO_CONFIG=1 UV_LOCKED=1", line)
@@ -2381,6 +2435,13 @@ class CleanupTests(ScriptTestCase):
         write(self.runner_temp, "ai-review-post.Q1/ai-review-output.json", "{}")
         write(self.runner_temp, "ai-review-post.Q1/posted", "")
         write(self.runner_temp, "ai-review-post.R2/ai-review-output.json", "{}")
+        write(self.runner_temp, "other/file.txt", "x\n")
+        proc = self.cleanup()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(os.listdir(self.runner_temp), ["other"])
+
+    def test_removes_a_cancelled_threads_steps_snapshot_directory(self):
+        write(self.runner_temp, "ai-review-threads.Q1/threads.json", "{}")
         write(self.runner_temp, "other/file.txt", "x\n")
         proc = self.cleanup()
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

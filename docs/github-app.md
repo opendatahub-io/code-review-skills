@@ -73,7 +73,7 @@ When `app_id` is set, the action mints the token in its `app-token` step, which 
 - It uses `actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc` (v3.4.0), with `app_id` passed as its `client-id` and `app_private_key` as its `private-key`. The private key is referenced in that step's `with:` and nowhere else.
 - The token is scoped to the reviewed repository only, with Pull requests write, Issues write, Contents read and Actions read.
 - The token is masked in the log and is not exposed as an output of the action. It is revoked when the job ends, and it would expire within an hour anyway.
-- The step that runs the review never sees the App key or the token. Neither do the earlier steps: the check for a deep review before the review starts uses the workflow token, which is why the job still needs `actions: read`.
+- The step that runs the review never sees the App key or the token. Neither do the earlier steps: the check for a deep review and the read of earlier review threads before the review starts use the workflow token, which is why the job still needs `actions: read` and `pull-requests` read access.
 - The mint is not allowed to fail quietly. If the App is not installed on the repository, or the key is wrong, the job fails instead of posting as `github-actions[bot]`.
 - The bot login is taken from the mint's `app-slug` output on every run, so there is nothing to configure when the App is renamed.
 
