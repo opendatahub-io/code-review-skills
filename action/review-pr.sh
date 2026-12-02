@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Steps of the GitHub Action in ../action.yml, kept here so shellcheck covers them.
 #
-# Usage: review-pr.sh {check|prepare|standdown|review|post|export|relay|cleanup}
+# Usage: review-pr.sh {check|prepare|standdown|threads|review|post|export|relay|cleanup}
 #
 # The agent step holds no write token. By default (backend openshell) the openshell image runs
 # as a privileged docker container, and agentic-ci inside it runs the agent in an OpenShell
@@ -13,6 +13,8 @@
 # The standdown step also holds the token, only to read the Actions API: it skips the review when
 # a review that should win makes it redundant (a deep review of the same head for a standard
 # review, a newer head for a deep review). The post step checks again before it writes.
+# The threads step holds the workflow token only to read the PR's review threads: it writes the
+# ones a human answered or resolved into the mount, as context for a standard review.
 # agentic-ci collects the agent's OpenTelemetry data. The review step copies the log to the runner
 # and totals its tokens and cost with the same agentic-ci release, the post step adds that usage
 # line to the summary, the export step pushes the log to the caller's MLflow when asked, and the
@@ -25,14 +27,14 @@
 #   AI_REVIEW_TRIGGERING_ACTOR    github.triggering_actor (check)
 #   AI_REVIEW_HARNESS             harness input (check, review, post)
 #   AI_REVIEW_MODE                mode input: standard or deep (check, prepare, standdown,
-#                                 review, post, relay)
+#                                 threads, review, post, relay)
 #   AI_REVIEW_DEEP_JOB            deep_review_job input (standdown, post)
 #   AI_REVIEW_DEEP_LABEL          deep_review_label input (check, post)
 #   AI_REVIEW_RECOMMEND_DEEP      recommend_deep_review input (check, prepare, post)
 #   AI_REVIEW_SUGGEST_REVIEWERS   suggest_reviewers input (post)
 #   AI_REVIEW_BOT_LOGIN           account the post token belongs to, empty for
 #                                 github-actions[bot] (check validates the bot_login input,
-#                                 post passes it to review.py); never the token
+#                                 threads and post pass it to review.py); never the token
 #   AI_REVIEW_CALLER_TOKEN        whether the github_token input is set, never the token (post)
 #   AI_REVIEW_DRAFT               pull_request.draft (check)
 #   AI_REVIEW_BACKEND             backend input: openshell or podman (review, cleanup)
@@ -62,8 +64,9 @@
 #                                 post: parent of the copy of the output and of the flag that the
 #                                 summary was posted, prepare and post: parent of the triage plan,
 #                                 review, post, export and relay: parent of the usage
-#                                 directory, standdown, export and relay: their working directory)
-#   GITHUB_TOKEN                  github.token (standdown); the github_token input, else a
+#                                 directory, standdown, threads, export and relay: their working
+#                                 directory, threads: parent of the snapshot before it moves)
+#   GITHUB_TOKEN                  github.token (standdown, threads); the github_token input, else a
 #                                 minted App token, else github.token (post); no other step
 #                                 gets one
 #
@@ -79,6 +82,8 @@
 #                                 a fresh .git with the history of the base and the head
 #   pr.diff, instructions.md      inputs of the review
 #   org-rules.yaml                the org review rules, in both modes
+#   threads.json                  earlier review threads a human answered or resolved, standard
+#                                 mode only
 #   plugin/                       a copy of this action, loaded with --plugin-dir
 #   out/                          the only place the review writes
 #   telemetry/                    where the openshell container's agentic-ci copies its OTEL log
@@ -94,7 +99,7 @@
 # instead of the checkout, and the review step removes it.
 #
 # prepare and post run in .ai-review-head. standdown runs in RUNNER_TEMP, before the checkout
-# exists, and export and relay run there too. review runs in .ai-review, not in a checkout, so
+# exists, and threads, export and relay run there too. review runs in .ai-review, not in a checkout, so
 # uvx does not read a uv config that arrives with the PR. check and cleanup run anywhere.
 
 set -euo pipefail
@@ -104,6 +109,7 @@ HEAD_DIR="${GITHUB_WORKSPACE:-}/.ai-review-head"
 DIFF_FILE="$AI_DIR/pr.diff"
 INSTRUCTIONS_FILE="$AI_DIR/instructions.md"
 ORG_RULES_FILE="$AI_DIR/org-rules.yaml"
+THREADS_FILE="$AI_DIR/threads.json"
 PLUGIN_DIR="$AI_DIR/plugin"
 OUT_DIR="$AI_DIR/out"
 OUT="$OUT_DIR/ai-review-output.json"
@@ -951,7 +957,7 @@ cmd_prepare() {
 
     mkdir -p -- "$AI_DIR"
     rm -rf -- "$OUT_DIR" "$PLUGIN_DIR" "$AI_DIR/repo"
-    rm -f -- "$DIFF_FILE" "$INSTRUCTIONS_FILE" "$ORG_RULES_FILE"
+    rm -f -- "$DIFF_FILE" "$INSTRUCTIONS_FILE" "$ORG_RULES_FILE" "$THREADS_FILE"
     # A plan from an earlier run must not reach this run's summary.
     local dir
     if dir="$(triage_dir)"; then
@@ -1299,6 +1305,13 @@ cmd_review() {
                 warning "org_review_rules is not passed to the codex harness yet: its image ships a github-code-review skill that takes no org-rules argument, so the rules are dropped until that gate is removed."
             fi
         fi
+        if [ -f "$THREADS_FILE" ] && [ ! -L "$THREADS_FILE" ]; then
+            if [ "$harness" = "claude-code" ]; then
+                prompt="$prompt $cdir/threads.json"
+            else
+                warning "Prior review threads are not passed to the codex harness yet: its image ships a github-code-review skill that takes no threads argument, so the review runs without them until that gate is removed."
+            fi
+        fi
     fi
 
     # The container is the sandbox: agentic-ci runs the agent with every tool enabled, so a
@@ -1543,6 +1556,42 @@ cmd_standdown() {
             error "Could not check for a review that should win (review.py exit $status)"
             ;;
     esac
+}
+
+# Write the PR's earlier review threads that a human answered or resolved to the mount, for a
+# standard review to read as context. Holds github.token only to read the review threads, and runs
+# in RUNNER_TEMP, never in the mount or the checkout. The snapshot is written outside the mount and
+# moved in whole. Context is optional: once the step's own setup checks pass, a failure warns,
+# leaves no file, and the review goes on. A broken action tree or workspace still fails the step.
+cmd_threads() {
+    require_workspace
+    refuse_redirected_workdirs
+    [ -n "${GITHUB_ACTION_PATH:-}" ] || error "GITHUB_ACTION_PATH is not set"
+    [ -n "${RUNNER_TEMP:-}" ] || error "RUNNER_TEMP is not set"
+    local review_py="$GITHUB_ACTION_PATH/$REVIEW_PY_REL"
+    [ -x "$review_py" ] || error "$review_py is missing or not executable"
+    require_review_lock "$review_py"
+    require_mode
+    rm -f -- "$THREADS_FILE"
+    if [ "$REVIEW_MODE" != "standard" ]; then
+        return 0
+    fi
+    [ -d "$AI_DIR" ] || error "$AI_DIR is missing: the prepare step did not run"
+
+    local tmp
+    tmp="$(mktemp -d "$RUNNER_TEMP/ai-review-threads.XXXXXX")"
+    harden_git
+    local status=0
+    UV_NO_CONFIG=1 UV_LOCKED=1 UV_PYTHON="$(command -v python3)" \
+        "$review_py" threads --platform github --output "$tmp/threads.json" || status=$?
+    if [ "$status" -eq 0 ] && [ -f "$tmp/threads.json" ] && [ ! -L "$tmp/threads.json" ] \
+        && mv -- "$tmp/threads.json" "$THREADS_FILE"; then
+        :
+    else
+        rm -f -- "$THREADS_FILE"
+        warning "Could not collect the prior review threads (review.py exit $status); the review runs without them."
+    fi
+    rm -rf -- "$tmp" || true
 }
 
 # Push the review's OTEL log to MLflow with agentic-ci mlflow-push, when the caller set both the
@@ -1870,10 +1919,11 @@ cmd_cleanup() {
     fi
 
     # A review step that was killed before its trap ran leaves its private TMPDIR and OTEL
-    # directory behind, and the post step leaves its copy of the review output.
+    # directory behind, the post step leaves its copy of the review output, and a threads step
+    # that was cancelled leaves its snapshot directory.
     if [ -n "${RUNNER_TEMP:-}" ]; then
         for dir in "$RUNNER_TEMP"/ai-review-tmp.* "$RUNNER_TEMP"/ai-review-otel.* \
-            "$RUNNER_TEMP"/ai-review-post.*; do
+            "$RUNNER_TEMP"/ai-review-post.* "$RUNNER_TEMP"/ai-review-threads.*; do
             if [ -d "$dir" ] && [ ! -L "$dir" ]; then
                 rm -rf -- "$dir" || failed=1
             fi
@@ -1888,13 +1938,14 @@ main() {
         check) cmd_check ;;
         prepare) cmd_prepare ;;
         standdown) cmd_standdown ;;
+        threads) cmd_threads ;;
         review) cmd_review ;;
         post) cmd_post ;;
         export) cmd_export ;;
         relay) cmd_relay ;;
         cleanup) cmd_cleanup ;;
         *)
-            echo "Usage: $0 {check|prepare|standdown|review|post|export|relay|cleanup}" >&2
+            echo "Usage: $0 {check|prepare|standdown|threads|review|post|export|relay|cleanup}" >&2
             exit 2
             ;;
     esac

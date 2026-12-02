@@ -220,6 +220,20 @@ runs:
         AI_REVIEW_MODE: ${{ inputs.mode }}
         AI_REVIEW_RECOMMEND_DEEP: ${{ inputs.recommend_deep_review }}
 
+    - name: Collect prior review threads
+      if: steps.check.outputs.skip != 'true' && steps.standdown.outputs.stand_down != 'true'
+      shell: bash
+      # Holds the token only to read the review threads, which it writes into the mount as context
+      # for a standard review; deep mode skips it. Not the workspace, which holds the PR's files.
+      working-directory: ${{ runner.temp }}
+      run: '"$GITHUB_ACTION_PATH/action/review-pr.sh" threads'
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        AI_REVIEW_MODE: ${{ inputs.mode }}
+        # The account the post token belongs to when github_token is set, so threads a personal
+        # access token posted count as ours. Only whether github_token is set reaches this step.
+        AI_REVIEW_BOT_LOGIN: ${{ inputs.github_token != '' && inputs.bot_login || '' }}
+
     - name: Review the pull request
       if: steps.check.outputs.skip != 'true' && steps.standdown.outputs.stand_down != 'true'
       shell: bash

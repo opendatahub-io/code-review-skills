@@ -15,6 +15,7 @@ Subcommands:
   display            Display review results in the terminal
   suggest-reviewers  Suggest reviewers based on git history of modified files
   stand-down         Exit 10 when another review should win over this one (GitHub only)
+  threads            Write the earlier review threads a human answered or resolved, as context
 
 Environment variables (for 'post' with GitLab):
   GITLAB_API_TOKEN              GitLab Personal Access Token (required)
@@ -61,10 +62,16 @@ Usage:
   review.py display review.json [--chill|--no-chill] [--inline-fixes|--no-inline-fixes]
   review.py suggest-reviewers [--verbose]
   review.py suggest-reviewers --platform github [--verbose]
+  review.py threads --output PATH
+  review.py threads --platform github --output PATH
 
 'suggest-reviewers --platform github' runs in a checkout holding the pull
 request's base and head commits, and reads the same environment as 'post
 --platform github'. GITHUB_TOKEN also needs contents: read for the history query.
+
+'threads' reads the same environment as 'post' on each platform but only reads: on GitHub
+GITHUB_TOKEN needs pull-requests: read. Without a token or a merge request or pull request,
+and on any API error, it writes an empty snapshot and exits 0.
 """
 
 from __future__ import annotations
@@ -548,6 +555,21 @@ def _gitlab_find_summary_note_ids(session: requests.Session, api_base: str) -> l
     return ids
 
 
+def _gitlab_human_notes(notes: list[Any]) -> list[Any]:
+    """The notes a human wrote: not system notes, and without the AI review marker.
+
+    Cleanup keeps a discussion with one of these, and the thread snapshot shows it to the agent,
+    so both read the same rule.
+    """
+    return [
+        n
+        for n in notes
+        if isinstance(n, dict)
+        and not n.get("system", False)
+        and not _AI_REVIEW_MARKER_RE.search(n.get("body") if isinstance(n.get("body"), str) else "")
+    ]
+
+
 def _gitlab_delete_previous_discussions(
     session: requests.Session, api_base: str, *, verbose: bool = False
 ) -> None:
@@ -575,12 +597,7 @@ def _gitlab_delete_previous_discussions(
         if first_note.get("resolved"):
             skipped += 1
             continue
-        human_replies = [
-            n
-            for n in notes[1:]
-            if not n.get("system", False) and not _AI_REVIEW_MARKER_RE.search(n.get("body", ""))
-        ]
-        if human_replies:
+        if _gitlab_human_notes(notes[1:]):
             skipped += 1
             continue
         to_delete.append((d["id"], first_note["id"]))
@@ -778,6 +795,24 @@ def _gitlab_build_summary_body(
     return summary + footer
 
 
+def _gitlab_server_url() -> str:
+    """Return CI_SERVER_URL once it is HTTPS and on CI_SERVER_HOST, so the token goes nowhere else.
+
+    Raises ValueError naming the problem.
+    """
+    gitlab_url = os.environ.get("CI_SERVER_URL", "https://gitlab.com").rstrip("/")
+    parsed_url = urlparse(gitlab_url)
+    if parsed_url.scheme != "https":
+        raise ValueError(f"CI_SERVER_URL must use HTTPS, got scheme: {parsed_url.scheme}")
+    expected_host = os.environ.get("CI_SERVER_HOST")
+    if expected_host and parsed_url.hostname != expected_host:
+        raise ValueError(
+            f"CI_SERVER_URL hostname ({parsed_url.hostname}) "
+            f"does not match CI_SERVER_HOST ({expected_host})"
+        )
+    return gitlab_url
+
+
 def _gitlab_post(args: argparse.Namespace) -> None:
     """Post review results to a GitLab MR."""
     token = os.environ.get("GITLAB_API_TOKEN")
@@ -802,7 +837,6 @@ def _gitlab_post(args: argparse.Namespace) -> None:
         _error("CI_PROJECT_ID and CI_MERGE_REQUEST_IID must be numeric")
         sys.exit(1)
 
-    gitlab_url = os.environ.get("CI_SERVER_URL", "https://gitlab.com").rstrip("/")
     start_sha = base_sha
     job_name = os.environ.get("CI_JOB_NAME")
     job_url = os.environ.get("CI_JOB_URL")
@@ -816,17 +850,10 @@ def _gitlab_post(args: argparse.Namespace) -> None:
         _error(f"Failed to parse review JSON: {e}")
         sys.exit(1)
 
-    parsed_url = urlparse(gitlab_url)
-    if parsed_url.scheme != "https":
-        _error(f"CI_SERVER_URL must use HTTPS, got scheme: {parsed_url.scheme}")
-        sys.exit(1)
-
-    expected_host = os.environ.get("CI_SERVER_HOST")
-    if expected_host and parsed_url.hostname != expected_host:
-        _error(
-            f"CI_SERVER_URL hostname ({parsed_url.hostname}) "
-            f"does not match CI_SERVER_HOST ({expected_host})"
-        )
+    try:
+        gitlab_url = _gitlab_server_url()
+    except ValueError as e:
+        _error(str(e))
         sys.exit(1)
 
     api_base = f"{gitlab_url}/api/v4/projects/{project_id}/merge_requests/{mr_iid}"
@@ -1410,9 +1437,12 @@ def _github_thread_root_to_delete(thread: Any, dropped: set[tuple[str, int]]) ->
 
 
 def _github_fetch_review_threads(
-    session: requests.Session, ctx: _GitHubContext
+    session: requests.Session, ctx: _GitHubContext, skipping: str = "skipping cleanup"
 ) -> list[Any] | None:
-    """Return every review thread of the PR, or None when GraphQL did not answer cleanly."""
+    """Return every review thread of the PR, or None when GraphQL did not answer cleanly.
+
+    ``skipping`` ends each warning and names what the caller gives up.
+    """
     threads: list[Any] = []
     after: str | None = None
     while True:
@@ -1430,7 +1460,7 @@ def _github_fetch_review_threads(
         )
         if resp.status_code != 200:
             _github_annotation(
-                "warning", f"Review thread query failed (HTTP {resp.status_code}); skipping cleanup"
+                "warning", f"Review thread query failed (HTTP {resp.status_code}); {skipping}"
             )
             return None
         try:
@@ -1440,15 +1470,13 @@ def _github_fetch_review_threads(
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(payload, dict) or payload.get("errors") or not data:
             _github_annotation(
-                "warning", "Review thread query returned errors or no data; skipping cleanup"
+                "warning", f"Review thread query returned errors or no data; {skipping}"
             )
             return None
         pull_request = (data.get("repository") or {}).get("pullRequest")
         connection = (pull_request or {}).get("reviewThreads")
         if not isinstance(connection, dict):
-            _github_annotation(
-                "warning", "Review thread query found no pull request; skipping cleanup"
-            )
+            _github_annotation("warning", f"Review thread query found no pull request; {skipping}")
             return None
         threads.extend(connection.get("nodes") or [])
         page_info = connection.get("pageInfo") or {}
@@ -1497,6 +1525,216 @@ def _github_delete_previous_threads(
                 print(resp.text, file=sys.stderr)
     _success(f"Deleted {deleted}/{len(to_delete)} previous thread(s)")
     return protected
+
+
+# ---------------------------------------------------------------------------
+# Prior review threads
+# ---------------------------------------------------------------------------
+
+# Bounds of the snapshot the agent reads: newest threads first, unresolved before resolved.
+_THREADS_MAX = 50
+_THREADS_BODY_CHARS = 4000
+_THREADS_MAX_BYTES = 256 * 1024
+
+
+# An HTML comment, or an unclosed one up to the end: GitHub and GitLab render neither, so a
+# maintainer reading the thread never sees what it says. The review marker is one too.
+_HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
+
+
+def _thread_text(body: Any) -> str:
+    """A note body as people see it: HTML comments removed, cut to the body limit.
+
+    A dismissal hidden in a comment would reach the agent but not the maintainers.
+    """
+    text = _HTML_COMMENT_RE.sub("", body if isinstance(body, str) else "").strip()
+    return text[:_THREADS_BODY_CHARS]
+
+
+def _thread_line(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _author_name(author: Any, key: str) -> str:
+    name = author.get(key) if isinstance(author, dict) else None
+    return name if isinstance(name, str) and name else "ghost"
+
+
+def _github_snapshot_is_ours(node: Any) -> bool:
+    """Whether a thread comment is ours, for the snapshot only.
+
+    The step that takes the snapshot runs before an App token is minted, so it cannot know the
+    App's login. Any Bot that ends a comment with our marker counts: a person's account cannot
+    be a Bot. The post step still checks with the exact identity before it deletes anything.
+    """
+    if not isinstance(node, dict) or not _github_trailing_marker(node.get("body")):
+        return False
+    author = node.get("author")
+    return _github_graphql_is_ours(author) or (
+        isinstance(author, dict) and author.get("__typename") == "Bot"
+    )
+
+
+def _github_snapshot_is_human(node: dict[str, Any]) -> bool:
+    """Whether a reply is a person's: not ours, and not another app's (a deleted account is)."""
+    author = node.get("author")
+    is_bot = isinstance(author, dict) and author.get("__typename") == "Bot"
+    return not is_bot and not _github_snapshot_is_ours(node)
+
+
+def _github_snapshot_threads(threads: list[Any]) -> tuple[list[dict[str, Any]], int]:
+    """Our threads that a human answered or resolved, newest first, and how many were skipped."""
+    kept: list[dict[str, Any]] = []
+    skipped = 0
+    for thread in reversed(threads):
+        comments = thread.get("comments") if isinstance(thread, dict) else None
+        if not isinstance(comments, dict) or not isinstance(comments.get("nodes"), list):
+            continue
+        nodes = [n for n in comments["nodes"] if isinstance(n, dict)]
+        if not nodes or not _github_snapshot_is_ours(nodes[0]):
+            continue
+        page_info = comments.get("pageInfo")
+        if not isinstance(page_info, dict) or page_info.get("hasNextPage"):
+            # Never half-read a conversation, as cleanup never deletes one.
+            skipped += 1
+            continue
+        resolved = thread.get("isResolved") is True
+        if not resolved and not any(_github_snapshot_is_human(n) for n in nodes[1:]):
+            continue
+        path = thread.get("path")
+        kept.append(
+            {
+                "path": path if isinstance(path, str) else None,
+                "line": None if thread.get("isOutdated") else _thread_line(thread.get("line")),
+                "resolved": resolved,
+                "finding": _thread_text(nodes[0].get("body")),
+                "notes": [
+                    {
+                        "author": _author_name(n.get("author"), "login"),
+                        "bot": _github_snapshot_is_ours(n),
+                        "body": _thread_text(n.get("body")),
+                    }
+                    for n in nodes[1:]
+                ],
+            }
+        )
+    return kept, skipped
+
+
+def _gitlab_snapshot_threads(discussions: list[Any]) -> list[dict[str, Any]]:
+    """Our discussions that a human answered or resolved, newest first.
+
+    Ours and human mean what they mean to cleanup: the marker on the root, and
+    ``_gitlab_human_notes`` for the replies.
+    """
+    kept: list[dict[str, Any]] = []
+    for d in reversed(discussions):
+        notes = d.get("notes") if isinstance(d, dict) else None
+        notes = [n for n in notes if isinstance(n, dict)] if isinstance(notes, list) else []
+        if not notes:
+            continue
+        root = notes[0]
+        position = root.get("position")
+        body = root.get("body")
+        if not isinstance(position, dict) or not _is_ai_review_comment(
+            body if isinstance(body, str) else ""
+        ):
+            continue
+        replies = [n for n in notes[1:] if not n.get("system", False)]
+        resolved = root.get("resolved") is True
+        if not resolved and not _gitlab_human_notes(replies):
+            continue
+        path = position.get("new_path")
+        kept.append(
+            {
+                "path": path if isinstance(path, str) else None,
+                "line": _thread_line(position.get("new_line")),
+                "resolved": resolved,
+                "finding": _thread_text(body),
+                "notes": [
+                    {
+                        "author": _author_name(n.get("author"), "username"),
+                        "bot": not _gitlab_human_notes([n]),
+                        "body": _thread_text(n.get("body")),
+                    }
+                    for n in replies
+                ],
+            }
+        )
+    return kept
+
+
+def _threads_json(threads: list[dict[str, Any]], omitted: int) -> str:
+    return json.dumps({"version": 1, "threads": threads, "omitted_threads": omitted}, indent=2)
+
+
+def _write_threads_snapshot(path: str, threads: list[dict[str, Any]], skipped: int) -> None:
+    """Write the snapshot within the count and size limits, newest threads first.
+
+    Unresolved threads go first: an open conversation matters more than a settled one. A thread
+    that does not fit is left out on its own, so one long thread cannot crowd out the rest.
+    """
+    kept: list[dict[str, Any]] = []
+    omitted = skipped
+    # Room for the omitted count, which grows by a few digits at most.
+    budget = _THREADS_MAX_BYTES - 32
+    for thread in sorted(threads, key=lambda t: t["resolved"]):
+        if len(kept) < _THREADS_MAX and len(_threads_json([*kept, thread], 0).encode()) <= budget:
+            kept.append(thread)
+        else:
+            omitted += 1
+    Path(path).write_text(_threads_json(kept, omitted) + "\n", encoding="utf-8")
+    _step(f"Wrote {len(kept)} prior review thread(s) to {path} ({omitted} omitted)")
+
+
+def _gitlab_threads() -> tuple[list[dict[str, Any]], int]:
+    token = os.environ.get("GITLAB_API_TOKEN")
+    project_id = os.environ.get("CI_PROJECT_ID", "")
+    mr_iid = os.environ.get("CI_MERGE_REQUEST_IID", "")
+    if not token or not project_id.isdigit() or not mr_iid.isdigit():
+        _warning("No GitLab token or merge request; writing an empty thread snapshot")
+        return [], 0
+    try:
+        gitlab_url = _gitlab_server_url()
+    except ValueError as e:
+        _warning(f"{e}; writing an empty thread snapshot")
+        return [], 0
+    session = _SafeSession()
+    session.headers.update({"PRIVATE-TOKEN": token})
+    api_base = f"{gitlab_url}/api/v4/projects/{project_id}/merge_requests/{mr_iid}"
+    return _gitlab_snapshot_threads(_gitlab_paginated_get(session, f"{api_base}/discussions")), 0
+
+
+def _github_threads() -> tuple[list[dict[str, Any]], int]:
+    if not os.environ.get("GITHUB_TOKEN"):
+        _warning("GITHUB_TOKEN is not set; writing an empty thread snapshot")
+        return [], 0
+    ctx = _github_load_context()
+    threads = _github_fetch_review_threads(
+        _github_session(ctx), ctx, skipping="writing an empty thread snapshot"
+    )
+    return _github_snapshot_threads(threads or [])
+
+
+def cmd_threads(args: argparse.Namespace) -> None:
+    """Write the review threads a human answered or resolved, for the agent to read as context.
+
+    Context is optional, so an API failure writes an empty snapshot and exits 0.
+    """
+    platform = "github" if args.platform == "github" else _detect_platform()
+    threads: list[dict[str, Any]] = []
+    skipped = 0
+    try:
+        if platform == "github":
+            threads, skipped = _github_threads()
+        elif platform == "gitlab":
+            threads, skipped = _gitlab_threads()
+        else:
+            _step("Not in a GitLab merge request pipeline; writing an empty thread snapshot")
+    except (requests.exceptions.RequestException, ValueError) as e:
+        _warning(f"Could not read the review threads ({type(e).__name__}); writing an empty one")
+        threads, skipped = [], 0
+    _write_threads_snapshot(args.output, threads, skipped)
 
 
 # ---------------------------------------------------------------------------
@@ -3165,6 +3403,25 @@ def main() -> None:
         help=f"display name of the deep review job (default: {_GITHUB_DEEP_JOB_DEFAULT})",
     )
     standdown_parser.set_defaults(func=cmd_stand_down)
+
+    threads_parser = subparsers.add_parser(
+        "threads",
+        help=(
+            "Write the earlier review threads that a human answered or resolved to a JSON "
+            "file, as context for the next review"
+        ),
+    )
+    threads_parser.add_argument(
+        "--platform",
+        choices=["auto", "github"],
+        default="auto",
+        help=(
+            "auto reads the GitLab merge request and otherwise writes an empty snapshot; "
+            "github reads the pull request named by the Actions event (never auto-detected)"
+        ),
+    )
+    threads_parser.add_argument("--output", required=True, metavar="PATH", help="File to write")
+    threads_parser.set_defaults(func=cmd_threads)
 
     args = parser.parse_args()
     if args.command == "post" and args.platform != "github":
